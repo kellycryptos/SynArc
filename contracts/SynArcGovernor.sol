@@ -27,12 +27,12 @@ contract SynArcGovernor {
         uint256 snapshotBlock;
     }
 
-    SynArcToken public token;
-    SynArcTreasury public treasury;
+    SynArcToken public immutable token; // F-35
+    SynArcTreasury public immutable treasury; // F-35
     uint256 public proposalCount;
     mapping(uint256 => Proposal) public proposals;
     mapping(uint256 => mapping(address => bool)) public hasVoted;
-    uint256 public executionDelay;
+    uint256 public immutable executionDelay; // F-35
 
     // Large withdrawal threshold config (default 50 USDC, i.e., 50 * 10^6)
     uint256 public largeWithdrawalThreshold = 50 * 10**6;
@@ -65,6 +65,8 @@ contract SynArcGovernor {
     event LargeWithdrawalConfigUpdated(uint256 oldThreshold, uint256 newThreshold, uint256 oldVotingThreshold, uint256 newVotingThreshold);
 
     constructor(address _token, address payable _treasury, uint256 _executionDelay) {
+        require(_token != address(0), "Invalid token address"); // F-39
+        require(_treasury != address(0), "Invalid treasury address"); // F-39
         token = SynArcToken(_token);
         treasury = SynArcTreasury(_treasury);
         executionDelay = _executionDelay;
@@ -225,7 +227,7 @@ contract SynArcGovernor {
         return weight;
     }
 
-    function execute(uint256 proposalId) external payable {
+    function execute(uint256 proposalId) external { // F-05
         Proposal storage p = proposals[proposalId];
         require(state(proposalId) == ProposalState.Succeeded, "Proposal cannot be executed");
         

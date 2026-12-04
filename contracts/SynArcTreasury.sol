@@ -47,12 +47,14 @@ contract SynArcTreasury is Ownable, ReentrancyGuard, Pausable {
 
     // --- Contract State ---
     address public governor;
-    address public usdcToken;
-    address public eurcToken;
+    address public immutable usdcToken; // F-35
+    address public immutable eurcToken; // F-35
     address public agentAddress;
 
     uint256 public usdcBalance;
     uint256 public eurcBalance;
+    uint256 public usdcReserved; // F-08
+    uint256 public eurcReserved; // F-08
 
     // Safety & Governance Thresholds
     uint256 public humanReviewThreshold = 50 * 10**6; // 50 USDC default
@@ -63,6 +65,8 @@ contract SynArcTreasury is Ownable, ReentrancyGuard, Pausable {
     mapping(address => bool) public authorizedAgents;
     mapping(address => bool) public authorizedHumanReviewers;
 
+    event GovernorUpdated(address indexed oldGovernor, address indexed newGovernor); // F-11
+    event AgentAddressUpdated(address indexed oldAgent, address indexed newAgent); // F-11
     event AgentAuthorizationUpdated(address indexed agent, bool authorized);
     event HumanReviewerUpdated(address indexed reviewer, bool authorized);
     event AgentReleaseCapUpdated(uint256 oldCap, uint256 newCap);
@@ -142,6 +146,7 @@ contract SynArcTreasury is Ownable, ReentrancyGuard, Pausable {
     // Idempotency guards
     mapping(bytes32 => bool) public executedReleases; // releaseKey = keccak256(proposalId, milestoneId, invoiceHash)
     mapping(uint256 => bool) public proposalReleased; // Legacy proposal idempotency guard
+    mapping(bytes32 => bool) public releasedOrders; // F-42
 
     // Document entries
     mapping(bytes32 => ReleaseEntry) public releaseEntries;
@@ -227,6 +232,8 @@ contract SynArcTreasury is Ownable, ReentrancyGuard, Pausable {
     }
 
     constructor(address _usdcToken, address _eurcToken) Ownable(msg.sender) {
+        require(_usdcToken != address(0), "Invalid USDC address"); // F-12
+        require(_eurcToken != address(0), "Invalid EURC address"); // F-13
         governor = msg.sender;
         usdcToken = _usdcToken;
         eurcToken = _eurcToken;
@@ -234,10 +241,12 @@ contract SynArcTreasury is Ownable, ReentrancyGuard, Pausable {
 
     function setGovernor(address _governor) external onlyOwner {
         require(_governor != address(0), "Invalid governor address");
+        emit GovernorUpdated(governor, _governor); // F-11
         governor = _governor;
     }
 
     function setAgentAddress(address _agentAddress) external onlyOwner {
+        emit AgentAddressUpdated(agentAddress, _agentAddress); // F-11
         agentAddress = _agentAddress;
         if (_agentAddress != address(0)) {
             authorizedAgents[_agentAddress] = true;
@@ -461,6 +470,12 @@ contract SynArcTreasury is Ownable, ReentrancyGuard, Pausable {
         string memory description,
         string memory deliverableURI
     ) internal {
+        // F-08: Track tokens committed to queued withdrawals.
+        if (token == usdcToken) {
+            usdcReserved += amount;
+        } else if (token == eurcToken) {
+            eurcReserved += amount;
+        }
         withdrawalCount++;
         queuedWithdrawals[withdrawalCount] = QueuedWithdrawal({
             id: withdrawalCount,
@@ -550,15 +565,15 @@ contract SynArcTreasury is Ownable, ReentrancyGuard, Pausable {
         uint8 aiConfidenceScore
     ) internal view returns (ValidationContext memory ctx) {
         ctx.releaseKey = keccak256(abi.encodePacked(proposalId, milestoneId, invoiceHash));
+        bytes32 orderKey = keccak256(abi.encodePacked(proposalId, milestoneId)); // F-42
 
         // 1. Idempotency Check
-        if (executedReleases[ctx.releaseKey] || (proposalId > 0 && proposalReleased[proposalId])) {
+        if (releasedOrders[orderKey] || executedReleases[ctx.releaseKey] || (proposalId > 0 && proposalReleased[proposalId])) { // F-42
             ctx.isDuplicate = true;
             return ctx;
         }
 
         // 2. Order Lookup
-        bytes32 orderKey = keccak256(abi.encodePacked(proposalId, milestoneId));
         if (registeredOrders[orderKey].exists) {
             OrderTerms storage term = registeredOrders[orderKey];
             ctx.orderRecipient = term.recipient;
@@ -700,6 +715,8 @@ contract SynArcTreasury is Ownable, ReentrancyGuard, Pausable {
         if (!ctx.balanceOk) revert InsufficientTreasuryBalance(usdcBalance, amount);
 
         // State mutations
+        bytes32 orderKey = keccak256(abi.encodePacked(proposalId, milestoneId)); // F-42
+        releasedOrders[orderKey] = true; // F-42
         executedReleases[ctx.releaseKey] = true;
         if (proposalId > 0) {
             proposalReleased[proposalId] = true;
@@ -812,6 +829,12 @@ contract SynArcTreasury is Ownable, ReentrancyGuard, Pausable {
         require(block.timestamp >= q.executionTime, "Timelock not expired");
 
         q.executed = true;
+        // F-08: Consume the reservation before transferring queued funds.
+        if (q.token == usdcToken) {
+            usdcReserved -= q.amount;
+        } else if (q.token == eurcToken) {
+            eurcReserved -= q.amount;
+        }
         IERC20(q.token).safeTransfer(q.recipient, q.amount);
 
         _addTransaction("Outflow", q.recipient, q.amount, q.tokenSymbol, q.description, q.deliverableURI);
@@ -836,8 +859,10 @@ contract SynArcTreasury is Ownable, ReentrancyGuard, Pausable {
         q.canceled = true;
         
         if (q.token == usdcToken) {
+            usdcReserved -= q.amount; // F-08
             usdcBalance += q.amount;
         } else if (q.token == eurcToken) {
+            eurcReserved -= q.amount; // F-08
             eurcBalance += q.amount;
         }
 
@@ -846,14 +871,18 @@ contract SynArcTreasury is Ownable, ReentrancyGuard, Pausable {
 
     function syncBalance() external nonReentrant whenNotPaused {
         uint256 actualUsdc = IERC20(usdcToken).balanceOf(address(this));
-        if (actualUsdc > usdcBalance) {
-            emit Inflow(msg.sender, actualUsdc - usdcBalance, "USDC", "Direct transfer sync", block.timestamp);
-            usdcBalance = actualUsdc;
+        // F-08: Reserved tokens are already tracked, not new inflows.
+        if (actualUsdc > usdcBalance + usdcReserved) {
+            uint256 untracked = actualUsdc - (usdcBalance + usdcReserved);
+            emit Inflow(msg.sender, untracked, "USDC", "Direct transfer sync", block.timestamp);
+            usdcBalance += untracked;
         }
         uint256 actualEurc = IERC20(eurcToken).balanceOf(address(this));
-        if (actualEurc > eurcBalance) {
-            emit Inflow(msg.sender, actualEurc - eurcBalance, "EURC", "Direct transfer sync", block.timestamp);
-            eurcBalance = actualEurc;
+        // F-08: Apply the same reservation accounting to EURC.
+        if (actualEurc > eurcBalance + eurcReserved) {
+            uint256 untracked = actualEurc - (eurcBalance + eurcReserved);
+            emit Inflow(msg.sender, untracked, "EURC", "Direct transfer sync", block.timestamp);
+            eurcBalance += untracked;
         }
     }
 

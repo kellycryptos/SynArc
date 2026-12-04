@@ -112,6 +112,7 @@ contract SynArcAgent is Ownable, ReentrancyGuard, Pausable {
         address _executor,
         string memory _frameworkModel
     ) Ownable(_owner) {
+        require(_executor != address(0), "Invalid executor address"); // F-21
         executor = _executor;
         frameworkModel = _frameworkModel;
         emit ExecutorUpdated(address(0), _executor);
@@ -333,8 +334,9 @@ contract SynArcAgent is Ownable, ReentrancyGuard, Pausable {
         require(amount > 0, "Amount must be > 0");
         require(amount <= maxRebalanceAmount, "Amount exceeds limit per rebalance");
         
-        IERC20(usdcToken).approve(campaign, amount);
+        IERC20(usdcToken).forceApprove(campaign, amount); // F-16 / F-17
         ISynArcCrowdfund(campaign).contribute(amount);
+        IERC20(usdcToken).forceApprove(campaign, 0); // F-16 / F-17
         emit CampaignFunded(campaign, amount);
     }
 
@@ -350,12 +352,18 @@ contract SynArcAgent is Ownable, ReentrancyGuard, Pausable {
         require(amount > 0, "Amount must be > 0");
         require(amount <= maxRebalanceAmount, "Amount exceeds limit per rebalance");
         
+        require(targetContract != address(0) && targetContract.code.length > 0, "Invalid target contract"); // F-20
+        uint256 balBefore = IERC20(token).balanceOf(address(this)); // F-15 (partial)
+
         // Approve spending of target contract
-        IERC20(token).approve(targetContract, amount);
+        IERC20(token).forceApprove(targetContract, amount); // F-16 / F-17
         
         // Trigger yield operation or pool sweep
         (bool success, ) = targetContract.call(data);
         require(success, "Yield strategy execution failed");
+        uint256 balAfter = IERC20(token).balanceOf(address(this)); // F-15 (partial)
+        require(balAfter + amount >= balBefore, "Strategy spent more than amount"); // F-15 (partial)
+        IERC20(token).forceApprove(targetContract, 0); // F-16 / F-17
         
         emit StrategyExecuted(targetContract, amount);
     }
