@@ -112,6 +112,7 @@ contract SynArcAgent is Ownable, ReentrancyGuard, Pausable {
         address _executor,
         string memory _frameworkModel
     ) Ownable(_owner) {
+        require(_executor != address(0), "Invalid executor address");
         executor = _executor;
         frameworkModel = _frameworkModel;
         emit ExecutorUpdated(address(0), _executor);
@@ -330,11 +331,13 @@ contract SynArcAgent is Ownable, ReentrancyGuard, Pausable {
         address usdcToken,
         uint256 amount
     ) external onlyExecutorOrOwner nonReentrant whenNotPaused {
+        require(campaign != address(0) && usdcToken != address(0), "Invalid address");
         require(amount > 0, "Amount must be > 0");
         require(amount <= maxRebalanceAmount, "Amount exceeds limit per rebalance");
         
-        IERC20(usdcToken).approve(campaign, amount);
+        IERC20(usdcToken).forceApprove(campaign, amount);
         ISynArcCrowdfund(campaign).contribute(amount);
+        IERC20(usdcToken).forceApprove(campaign, 0);
         emit CampaignFunded(campaign, amount);
     }
 
@@ -347,16 +350,27 @@ contract SynArcAgent is Ownable, ReentrancyGuard, Pausable {
         uint256 amount,
         bytes calldata data
     ) external onlyExecutorOrOwner nonReentrant whenNotPaused {
+        require(targetContract != address(0) && targetContract.code.length > 0, "Invalid target contract");
+        require(token != address(0), "Invalid token address");
         require(amount > 0, "Amount must be > 0");
         require(amount <= maxRebalanceAmount, "Amount exceeds limit per rebalance");
-        
-        // Approve spending of target contract
-        IERC20(token).approve(targetContract, amount);
-        
+
+        uint256 balanceBefore = IERC20(token).balanceOf(address(this));
+
+        // Set exact allowance safely and reset residual allowance after execution
+        IERC20(token).forceApprove(targetContract, amount);
+
         // Trigger yield operation or pool sweep
         (bool success, ) = targetContract.call(data);
         require(success, "Yield strategy execution failed");
-        
+
+        IERC20(token).forceApprove(targetContract, 0);
+
+        uint256 balanceAfter = IERC20(token).balanceOf(address(this));
+        if (balanceAfter < balanceBefore) {
+            require(balanceBefore - balanceAfter <= amount, "Strategy spend exceeds amount");
+        }
+
         emit StrategyExecuted(targetContract, amount);
     }
 

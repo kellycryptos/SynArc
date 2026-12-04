@@ -47,12 +47,14 @@ contract SynArcTreasury is Ownable, ReentrancyGuard, Pausable {
 
     // --- Contract State ---
     address public governor;
-    address public usdcToken;
-    address public eurcToken;
+    address public immutable usdcToken;
+    address public immutable eurcToken;
     address public agentAddress;
 
     uint256 public usdcBalance;
     uint256 public eurcBalance;
+    uint256 public usdcReserved;
+    uint256 public eurcReserved;
 
     // Safety & Governance Thresholds
     uint256 public humanReviewThreshold = 50 * 10**6; // 50 USDC default
@@ -66,6 +68,8 @@ contract SynArcTreasury is Ownable, ReentrancyGuard, Pausable {
     event AgentAuthorizationUpdated(address indexed agent, bool authorized);
     event HumanReviewerUpdated(address indexed reviewer, bool authorized);
     event AgentReleaseCapUpdated(uint256 oldCap, uint256 newCap);
+    event GovernorUpdated(address indexed oldGovernor, address indexed newGovernor);
+    event AgentAddressUpdated(address indexed oldAgent, address indexed newAgent);
 
     // --- Data Structures ---
     struct OrderTerms {
@@ -227,6 +231,8 @@ contract SynArcTreasury is Ownable, ReentrancyGuard, Pausable {
     }
 
     constructor(address _usdcToken, address _eurcToken) Ownable(msg.sender) {
+        require(_usdcToken != address(0), "Invalid USDC address");
+        require(_eurcToken != address(0), "Invalid EURC address");
         governor = msg.sender;
         usdcToken = _usdcToken;
         eurcToken = _eurcToken;
@@ -234,11 +240,15 @@ contract SynArcTreasury is Ownable, ReentrancyGuard, Pausable {
 
     function setGovernor(address _governor) external onlyOwner {
         require(_governor != address(0), "Invalid governor address");
+        address oldGovernor = governor;
         governor = _governor;
+        emit GovernorUpdated(oldGovernor, _governor);
     }
 
     function setAgentAddress(address _agentAddress) external onlyOwner {
+        address oldAgent = agentAddress;
         agentAddress = _agentAddress;
+        emit AgentAddressUpdated(oldAgent, _agentAddress);
         if (_agentAddress != address(0)) {
             authorizedAgents[_agentAddress] = true;
             emit AgentAuthorizationUpdated(_agentAddress, true);
@@ -461,6 +471,11 @@ contract SynArcTreasury is Ownable, ReentrancyGuard, Pausable {
         string memory description,
         string memory deliverableURI
     ) internal {
+        if (token == usdcToken) {
+            usdcReserved += amount;
+        } else if (token == eurcToken) {
+            eurcReserved += amount;
+        }
         withdrawalCount++;
         queuedWithdrawals[withdrawalCount] = QueuedWithdrawal({
             id: withdrawalCount,
@@ -812,6 +827,11 @@ contract SynArcTreasury is Ownable, ReentrancyGuard, Pausable {
         require(block.timestamp >= q.executionTime, "Timelock not expired");
 
         q.executed = true;
+        if (q.token == usdcToken) {
+            usdcReserved -= q.amount;
+        } else if (q.token == eurcToken) {
+            eurcReserved -= q.amount;
+        }
         IERC20(q.token).safeTransfer(q.recipient, q.amount);
 
         _addTransaction("Outflow", q.recipient, q.amount, q.tokenSymbol, q.description, q.deliverableURI);
@@ -836,8 +856,10 @@ contract SynArcTreasury is Ownable, ReentrancyGuard, Pausable {
         q.canceled = true;
         
         if (q.token == usdcToken) {
+            usdcReserved -= q.amount;
             usdcBalance += q.amount;
         } else if (q.token == eurcToken) {
+            eurcReserved -= q.amount;
             eurcBalance += q.amount;
         }
 
@@ -846,14 +868,18 @@ contract SynArcTreasury is Ownable, ReentrancyGuard, Pausable {
 
     function syncBalance() external nonReentrant whenNotPaused {
         uint256 actualUsdc = IERC20(usdcToken).balanceOf(address(this));
-        if (actualUsdc > usdcBalance) {
-            emit Inflow(msg.sender, actualUsdc - usdcBalance, "USDC", "Direct transfer sync", block.timestamp);
-            usdcBalance = actualUsdc;
+        uint256 accountedUsdc = usdcBalance + usdcReserved;
+        if (actualUsdc > accountedUsdc) {
+            uint256 deltaUsdc = actualUsdc - accountedUsdc;
+            emit Inflow(msg.sender, deltaUsdc, "USDC", "Direct transfer sync", block.timestamp);
+            usdcBalance += deltaUsdc;
         }
         uint256 actualEurc = IERC20(eurcToken).balanceOf(address(this));
-        if (actualEurc > eurcBalance) {
-            emit Inflow(msg.sender, actualEurc - eurcBalance, "EURC", "Direct transfer sync", block.timestamp);
-            eurcBalance = actualEurc;
+        uint256 accountedEurc = eurcBalance + eurcReserved;
+        if (actualEurc > accountedEurc) {
+            uint256 deltaEurc = actualEurc - accountedEurc;
+            emit Inflow(msg.sender, deltaEurc, "EURC", "Direct transfer sync", block.timestamp);
+            eurcBalance += deltaEurc;
         }
     }
 

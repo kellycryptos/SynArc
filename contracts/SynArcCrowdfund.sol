@@ -16,12 +16,12 @@ contract SynArcCrowdfund is ReentrancyGuard {
         string description;
     }
 
-    address public creator;
-    address public recipient;
-    address public usdcToken;
-    uint256 public goal;
-    uint256 public deadline;
-    bool public isAgent;
+    address public immutable creator;
+    address public immutable recipient;
+    address public immutable usdcToken;
+    uint256 public immutable goal;
+    uint256 public immutable deadline;
+    bool public immutable isAgent;
     string public title;
     string public description;
     string public category;
@@ -57,6 +57,9 @@ contract SynArcCrowdfund is ReentrancyGuard {
         uint256[] memory milestoneAmounts,
         string[] memory milestoneDescriptions
     ) {
+        require(_creator != address(0), "Invalid creator address");
+        require(_recipient != address(0), "Invalid recipient address");
+        require(_usdcToken != address(0), "Invalid USDC address");
         require(milestoneTitles.length == milestoneAmounts.length && milestoneAmounts.length == milestoneDescriptions.length, "Mismatched milestones");
         require(_goal > 0, "Goal must be > 0");
         
