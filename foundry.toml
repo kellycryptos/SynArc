@@ -1,0 +1,14 @@
+# Foundry config used only for the Olympix pre-audit tests in test-foundry/.
+# The production build is Hardhat (see hardhat.config.ts); settings below mirror it
+# (viaIR, cancun, optimizer runs = 1) except for the compiler patch version.
+[profile.default]
+src = "contracts"
+test = "test-foundry"
+out = "out-foundry"
+cache_path = "cache-foundry"
+libs = ["foundry-lib"]
+solc_version = "0.8.28"
+evm_version = "cancun"
+via_ir = true
+optimizer = true
+optimizer_runs = 1

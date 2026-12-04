@@ -1,0 +1,2 @@
+@openzeppelin/contracts/=node_modules/@openzeppelin/contracts/
+forge-std/=foundry-lib/forge-std/src/

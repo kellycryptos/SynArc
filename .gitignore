@@ -59,3 +59,7 @@ airdrop_progress.json
 recipients.json
 get_recipients.js
 send_tokens_to_holders.js
+# Foundry (pre-audit tests)
+out-foundry/
+cache-foundry/
+foundry-lib/
