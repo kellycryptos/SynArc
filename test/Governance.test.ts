@@ -102,7 +102,7 @@ describe("SynArc Governance System", function () {
       await treasury.depositUSDC(depositAmount);
       await expect(
         treasury.connect(voter1).withdrawUSDC(executionTarget.address, depositAmount)
-      ).to.be.revertedWith("Only governor");
+      ).to.be.revertedWithCustomError(treasury, "Unauthorized");
     });
   });
 
@@ -112,6 +112,7 @@ describe("SynArc Governance System", function () {
     const proposalCategory = "Funding";
     const duration = 86400; // 1 day
     const treasuryImpact = 100n * 10n ** 6n; // 100 USDC
+    const DELIVERABLE_CID = "ipfs://QmPgvwkpDNgHSTx3V7NrLwCrQbppN39Zpji6o3TwbtVuiU";
 
     beforeEach(async function () {
       // Setup treasury funds
@@ -119,11 +120,13 @@ describe("SynArc Governance System", function () {
       await mockUSDC.approve(await treasury.getAddress(), treasuryImpact);
       await treasury.depositUSDC(treasuryImpact);
 
-      // Distribute token shares for voting power
-      await token.transfer(voter1.address, 1000n * 10n ** 18n);
-      await token.transfer(voter2.address, 500n * 10n ** 18n);
+      // Distribute token shares for voting power (>= 4% of 15M = 600,000 sARC quorum)
+      // Total Voter1 (625k) + Voter2 (375k) = 1M; 625k / 1M = 62.5% (< 66% supermajority)
+      await token.transfer(voter1.address, 625_000n * 10n ** 18n);
+      await token.transfer(voter2.address, 250_000n * 10n ** 18n);
 
-      // Delegate voting power (needed for snapshot tracking)
+      // Delegate voting power (needed for snapshot tracking + proposalThreshold)
+      await token.delegate(owner.address);
       await token.connect(voter1).delegate(voter1.address);
       await token.connect(voter2).delegate(voter2.address);
 
@@ -133,13 +136,14 @@ describe("SynArc Governance System", function () {
 
     it("should allow creating proposals", async function () {
       await expect(
-        governor.propose(
+        governor["propose(string,string,string,uint256,uint256,address,string)"](
           proposalTitle,
           proposalDesc,
           proposalCategory,
           duration,
           treasuryImpact,
-          executionTarget.address
+          executionTarget.address,
+          DELIVERABLE_CID
         )
       ).to.emit(governor, "ProposalCreated");
 
@@ -149,26 +153,31 @@ describe("SynArc Governance System", function () {
 
     it("should track proposal states and voting", async function () {
       // Create proposal
-      await governor.propose(
+      await governor["propose(string,string,string,uint256,uint256,address,string)"](
         proposalTitle,
         proposalDesc,
         proposalCategory,
         duration,
         treasuryImpact,
-        executionTarget.address
+        executionTarget.address,
+        DELIVERABLE_CID
       );
 
-      // Get proposal state (should be Active)
+      // Pending during voting delay, then Active
+      expect(await governor.state(1n)).to.equal(0); // 0 = Pending
+      await ethers.provider.send("evm_increaseTime", [3601]);
+      for (let i = 0; i < 6; i++) await ethers.provider.send("evm_mine", []);
+
       let state = await governor.state(1n);
       expect(state).to.equal(1); // 1 = Active
 
       // Cast vote
       await expect(governor.connect(voter1).castVote(1n, 1)) // 1 = For
         .to.emit(governor, "VoteCast")
-        .withArgs(voter1.address, 1n, 1, 1000n * 10n ** 18n, "");
+        .withArgs(voter1.address, 1n, 1, 625_000n * 10n ** 18n, "");
 
       const proposal = await governor.proposals(1n);
-      expect(proposal.forVotes).to.equal(1000n * 10n ** 18n);
+      expect(proposal.forVotes).to.equal(625_000n * 10n ** 18n);
 
       // Try double voting (should revert)
       await expect(governor.connect(voter1).castVote(1n, 1)).to.be.revertedWith(
@@ -178,14 +187,18 @@ describe("SynArc Governance System", function () {
 
     it("should succeed and queue proposal withdrawal, then execute it after delay", async function () {
       // Create proposal (100 USDC withdrawal, which is > 50 USDC threshold)
-      await governor.propose(
+      await governor["propose(string,string,string,uint256,uint256,address,string)"](
         proposalTitle,
         proposalDesc,
         proposalCategory,
         duration,
         treasuryImpact,
-        executionTarget.address
+        executionTarget.address,
+        DELIVERABLE_CID
       );
+
+      await ethers.provider.send("evm_increaseTime", [3601]);
+      for (let i = 0; i < 6; i++) await ethers.provider.send("evm_mine", []);
 
       // Vote For
       await governor.connect(voter1).castVote(1n, 1);
@@ -240,24 +253,27 @@ describe("SynArc Governance System", function () {
     });
 
     it("should require 66% supermajority for large withdrawals (>50 USDC) and fail if simple majority is not enough", async function () {
-      // Transfer more voting tokens to voter2 to have 600 votes
-      await token.transfer(voter2.address, 100n * 10n ** 18n);
+      // Transfer more voting tokens to voter2 to have 375k votes (625k vs 375k -> 62.5% < 66%)
+      await token.transfer(voter2.address, 125_000n * 10n ** 18n);
       await token.connect(voter2).delegate(voter2.address);
       await ethers.provider.send("evm_mine", []);
 
       // Create proposal (100 USDC withdrawal, which is > 50 USDC threshold)
-      await governor.propose(
+      await governor["propose(string,string,string,uint256,uint256,address,string)"](
         proposalTitle,
         proposalDesc,
         proposalCategory,
         duration,
         treasuryImpact,
-        executionTarget.address
+        executionTarget.address,
+        DELIVERABLE_CID
       );
 
-      // Vote: Voter1 (1000 votes) For, Voter2 (600 votes) Against
-      // Total For: 1000 (62.5%), Total Against: 600 (37.5%).
-      // Simple majority (1000 > 600) is true, but supermajority (62.5% < 66%) is false.
+      await ethers.provider.send("evm_increaseTime", [3601]);
+      for (let i = 0; i < 6; i++) await ethers.provider.send("evm_mine", []);
+
+      // Vote: Voter1 (625k votes) For, Voter2 (375k votes) Against
+      // Simple majority (625k > 375k) is true, but supermajority (62.5% < 66%) is false.
       await governor.connect(voter1).castVote(1n, 1); // 1 = For
       await governor.connect(voter2).castVote(1n, 0); // 0 = Against
 
@@ -275,14 +291,17 @@ describe("SynArc Governance System", function () {
 
     it("should allow emergency pause and cancellation of withdrawals by owner", async function () {
       // Create and execute a passed proposal to queue a withdrawal
-      await governor.propose(
+      await governor["propose(string,string,string,uint256,uint256,address,string)"](
         proposalTitle,
         proposalDesc,
         proposalCategory,
         duration,
         treasuryImpact,
-        executionTarget.address
+        executionTarget.address,
+        DELIVERABLE_CID
       );
+      await ethers.provider.send("evm_increaseTime", [3601]);
+      for (let i = 0; i < 6; i++) await ethers.provider.send("evm_mine", []);
       await governor.connect(voter1).castVote(1n, 1);
       
       await ethers.provider.send("evm_increaseTime", [duration + EXECUTION_DELAY + 10]);
@@ -293,16 +312,16 @@ describe("SynArc Governance System", function () {
       // Pause the treasury
       await treasury.pause();
 
-      // Try to execute withdrawal while paused (should revert)
-      await ethers.provider.send("evm_increaseTime", [86400]);
-      await ethers.provider.send("evm_mine", []);
+      // Try to execute withdrawal while paused (should revert before timelock/execution)
       await expect(treasury.executeWithdrawal(1n)).to.be.revertedWithCustomError(treasury, "EnforcedPause");
 
-      // Cancel the withdrawal
+      // Owner cancels the withdrawal in emergency pre-expiry (5.3.4 blocks post-expiry owner cancel)
       await expect(treasury.cancelWithdrawal(1n))
         .to.emit(treasury, "WithdrawalCanceled");
 
-      // Unpause the treasury
+      // Advance past original delay and unpause the treasury
+      await ethers.provider.send("evm_increaseTime", [86400]);
+      await ethers.provider.send("evm_mine", []);
       await treasury.unpause();
 
       // Try to execute the canceled withdrawal (should revert)

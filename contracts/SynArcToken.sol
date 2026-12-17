@@ -4,9 +4,11 @@ pragma solidity ^0.8.20;
 import "@openzeppelin/contracts/token/ERC20/ERC20.sol";
 import "@openzeppelin/contracts/token/ERC20/extensions/ERC20Permit.sol";
 import "@openzeppelin/contracts/token/ERC20/extensions/ERC20Votes.sol";
-import "@openzeppelin/contracts/access/Ownable.sol";
+import "@openzeppelin/contracts/access/Ownable2Step.sol";
 
-contract SynArcToken is ERC20, ERC20Permit, ERC20Votes, Ownable {
+contract SynArcToken is ERC20, ERC20Permit, ERC20Votes, Ownable2Step {
+    uint256 public constant MAX_SUPPLY = 100_000_000 * 10**18;
+
     constructor() 
         ERC20("SynArc Governance Token", "sARC") 
         ERC20Permit("SynArc Governance Token") 
@@ -16,7 +18,12 @@ contract SynArcToken is ERC20, ERC20Permit, ERC20Votes, Ownable {
         _mint(msg.sender, 15000000 * 10**decimals());
     }
 
+    function renounceOwnership() public pure override {
+        revert("Renounce ownership disabled");
+    }
+
     function mint(address to, uint256 amount) external onlyOwner {
+        require(totalSupply() + amount <= MAX_SUPPLY, "Max supply exceeded");
         _mint(to, amount);
     }
 

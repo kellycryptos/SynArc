@@ -69,8 +69,11 @@ describe("SynArc Pre-Audit Security Verification (Regressions & Open PoCs)", fun
       await mockEURC.approve(await treasury.getAddress(), depositAmt);
       await treasury.depositEURC(depositAmt);
 
-      // Impersonate/temporarily set owner as governor to queue withdrawals directly
+      // Live Governor is a contract -> setGovernor initiates 48h timelock
       await treasury.setGovernor(owner.address);
+      await ethers.provider.send("evm_increaseTime", [172801]);
+      await ethers.provider.send("evm_mine", []);
+      await treasury.confirmGovernorChange();
       await treasury.withdrawUSDC(recipient.address, queuedAmt);
       await treasury.withdrawEURC(recipient.address, queuedAmt);
 
@@ -104,9 +107,14 @@ describe("SynArc Pre-Audit Security Verification (Regressions & Open PoCs)", fun
       expect(await treasury.eurcBalance()).to.equal(depositAmt - queuedAmt);
     });
 
-    it("F-11: Treasury emits GovernorUpdated and AgentAddressUpdated events", async function () {
+    it("F-11 & 5.3.7: Treasury timelocks live Governor change and emits GovernorUpdated and AgentAddressUpdated", async function () {
       const oldGov = await treasury.governor();
       await expect(treasury.setGovernor(recipient.address))
+        .to.emit(treasury, "GovernorChangeRequested");
+
+      await ethers.provider.send("evm_increaseTime", [172801]);
+      await ethers.provider.send("evm_mine", []);
+      await expect(treasury.confirmGovernorChange())
         .to.emit(treasury, "GovernorUpdated")
         .withArgs(oldGov, recipient.address);
 
@@ -123,15 +131,16 @@ describe("SynArc Pre-Audit Security Verification (Regressions & Open PoCs)", fun
       const SynArcTreasury = await ethers.getContractFactory("SynArcTreasury");
       await expect(
         SynArcTreasury.deploy(ethers.ZeroAddress, await mockEURC.getAddress())
-      ).to.be.revertedWith("Invalid USDC address");
+      ).to.be.revertedWithCustomError(treasury, "BadParam");
       await expect(
         SynArcTreasury.deploy(await mockUSDC.getAddress(), ethers.ZeroAddress)
-      ).to.be.revertedWith("Invalid EURC address");
+      ).to.be.revertedWithCustomError(treasury, "BadParam");
     });
 
-    it("F-15 (partial), F-16, F-17, F-20: Agent resets allowances, checks target code, and bounds declared token spend", async function () {
+    it("F-15..F-20 & 5.2.9/5.3.14: Agent allowlists targets/selectors, blocks raw ERC20 transfers, resets allowances, and caps spend", async function () {
       const fundAmt = 20n * 10n ** 6n;
-      await mockUSDC.mint(await agent.getAddress(), 50n * 10n ** 6n);
+      await mockUSDC.mint(await agent.getAddress(), 60n * 10n ** 6n);
+      await agent.setAllowedToken(await mockUSDC.getAddress(), true, 30n * 10n ** 6n);
 
       // Rejects zero or EOA target
       await expect(
@@ -141,18 +150,31 @@ describe("SynArc Pre-Audit Security Verification (Regressions & Open PoCs)", fun
         agent.connect(executor).executeYieldStrategy(attacker.address, await mockUSDC.getAddress(), fundAmt, "0x")
       ).to.be.revertedWith("Invalid target contract");
 
-      // Rejects spending more of the declared token than `amount`
-      const overSpendData = mockUSDC.interface.encodeFunctionData("transfer", [attacker.address, fundAmt + 1n]);
+      // Blocks token contract itself / raw ERC20 transfer selectors
+      const transferData = mockUSDC.interface.encodeFunctionData("transfer", [recipient.address, fundAmt]);
       await expect(
-        agent.connect(executor).executeYieldStrategy(await mockUSDC.getAddress(), await mockUSDC.getAddress(), fundAmt, overSpendData)
-      ).to.be.revertedWith("Strategy spend exceeds amount");
+        agent.connect(executor).executeYieldStrategy(await mockUSDC.getAddress(), await mockUSDC.getAddress(), fundAmt, transferData)
+      ).to.be.revertedWith("Token contract cannot be strategy target");
 
-      // Normal execution resets allowance to 0 after call
-      const okData = mockUSDC.interface.encodeFunctionData("transfer", [recipient.address, fundAmt]);
-      await agent.connect(executor).executeYieldStrategy(await mockUSDC.getAddress(), await mockUSDC.getAddress(), fundAmt, okData);
-      expect(await mockUSDC.allowance(await agent.getAddress(), await mockUSDC.getAddress())).to.equal(0n);
+      // Allowlisted strategy (treasury.depositUSDC) succeeds and resets allowance to 0
+      const depositSel = treasury.interface.getFunction("depositUSDC(uint256)")!.selector;
+      await agent.setAllowedStrategy(await treasury.getAddress(), depositSel, true);
+      const okData = treasury.interface.encodeFunctionData("depositUSDC", [fundAmt]);
+      await agent.connect(executor).executeYieldStrategy(await treasury.getAddress(), await mockUSDC.getAddress(), fundAmt, okData);
+      expect(await mockUSDC.allowance(await agent.getAddress(), await treasury.getAddress())).to.equal(0n);
+      expect(await treasury.usdcBalance()).to.equal(fundAmt);
 
-      // fundCampaign also resets allowance to 0 after call
+      // Rejects spending more than per-tx token cap / rebalance limit
+      await expect(
+        agent.connect(executor).executeYieldStrategy(
+          await treasury.getAddress(),
+          await mockUSDC.getAddress(),
+          35n * 10n ** 6n,
+          treasury.interface.encodeFunctionData("depositUSDC", [35n * 10n ** 6n])
+        )
+      ).to.be.revertedWith("Amount exceeds token rebalance limit");
+
+      // fundCampaign requires allowlisted campaign and resets allowance to 0 after call
       const SynArcCrowdfund = await ethers.getContractFactory("SynArcCrowdfund");
       const campaign = await SynArcCrowdfund.deploy(
         owner.address,
@@ -168,6 +190,7 @@ describe("SynArc Pre-Audit Security Verification (Regressions & Open PoCs)", fun
         [100n * 10n ** 6n],
         ["Milestone 1"]
       );
+      await agent.setAllowedCampaign(await campaign.getAddress(), true);
       await agent.connect(executor).fundCampaign(await campaign.getAddress(), await mockUSDC.getAddress(), fundAmt);
       expect(await mockUSDC.allowance(await agent.getAddress(), await campaign.getAddress())).to.equal(0n);
     });
@@ -212,55 +235,85 @@ describe("SynArc Pre-Audit Security Verification (Regressions & Open PoCs)", fun
     });
   });
 
-  describe("Open Findings — Proof-of-Concept Tests", function () {
-    it("F-01 & F-02 & F-03 (Open): Zero-token proposer creates 0s votingDuration proposal passing with dust vote", async function () {
-      // Give attacker 0 sARC and give voter1 only 1 wei of sARC
+  describe("Fixed BugPoCer Findings — Security Assertions", function () {
+    it("5.1.2 / 5.1.5 / 5.1.6 / 5.3.1 (F-01/F-02/F-03): Enforces threshold, min duration, votingDelay, and 4% quorum", async function () {
       await token.transfer(voter1.address, 1n);
       await token.connect(voter1).delegate(voter1.address);
+      await token.delegate(owner.address);
       await ethers.provider.send("evm_mine", []);
 
-      // F-03: attacker with 0 sARC can propose; F-01: votingDuration = 0 is accepted without revert
+      // 0-sARC proposer rejected
       await expect(
         governor.connect(attacker)["propose(string,string,string,uint256,uint256,address,string)"](
-          "Zero Duration Proposal",
-          "Zero duration",
+          "Spam",
+          "No stake",
           "Funding",
-          0,
+          3600,
           0,
           ethers.ZeroAddress,
           ""
         )
-      ).to.emit(governor, "ProposalCreated");
+      ).to.be.revertedWith("Governor: proposer votes below proposal threshold");
 
-      // And a 1-second proposal from 0-sARC attacker passes immediately in the next block with just 1 wei vote (F-01, F-02)
-      await governor.connect(attacker)["propose(string,string,string,uint256,uint256,address,string)"](
-        "One Second Proposal",
-        "One second duration",
+      // Sub-minimum votingDuration rejected
+      await expect(
+        governor["propose(string,string,string,uint256,uint256,address,string)"](
+          "Too Short",
+          "Sub-min duration",
+          "Funding",
+          60,
+          0,
+          ethers.ZeroAddress,
+          ""
+        )
+      ).to.be.revertedWith("Governor: invalid voting duration");
+
+      // Valid proposal enters Pending during votingDelay; immediate vote is blocked
+      await governor["propose(string,string,string,uint256,uint256,address,string)"](
+        "Valid Quorum Test",
+        "Check delay and quorum",
         "Funding",
-        1,
+        3600,
         0,
         ethers.ZeroAddress,
         ""
       );
-      await governor.connect(voter1).castVote(2n, 1);
-      await ethers.provider.send("evm_increaseTime", [62]);
+      expect(await governor.state(1n)).to.equal(0); // Pending
+      await expect(governor.connect(voter1).castVote(1n, 1)).to.be.revertedWith("Proposal is not active");
+
+      // Advance past votingDelay -> vote with 1 wei fails 4% quorum -> Defeated
+      await ethers.provider.send("evm_increaseTime", [3601]);
+      for (let i = 0; i < 6; i++) await ethers.provider.send("evm_mine", []);
+      await governor.connect(voter1).castVote(1n, 1);
+
+      await ethers.provider.send("evm_increaseTime", [3600 + 62]);
       await ethers.provider.send("evm_mine", []);
-      expect(await governor.state(2n)).to.equal(4); // Succeeded
+      expect(await governor.state(1n)).to.equal(3); // Defeated (no quorum)
     });
 
-    it("F-09 (Open): Treasury owner can point governor to self and instant-withdraw", async function () {
-      const amt = 100n * 10n ** 6n;
+    it("5.2.14 / 5.3.7 (F-09): Live setGovernor is 48h-timelocked and proposalId > 0 withdrawal is queued", async function () {
+      const amt = 25n * 10n ** 6n;
       await mockUSDC.mint(owner.address, amt);
       await mockUSDC.approve(await treasury.getAddress(), amt);
       await treasury.depositUSDC(amt);
 
+      // Live governor is a contract, so setGovernor requires 48h delay before confirmGovernorChange
+      await expect(treasury.setGovernor(owner.address)).to.emit(treasury, "GovernorChangeRequested");
+      await expect(treasury.confirmGovernorChange()).to.be.revertedWithCustomError(treasury, "TimelockNotExpired");
+
+      await ethers.provider.send("evm_increaseTime", [172801]);
+      await ethers.provider.send("evm_mine", []);
+      await treasury.confirmGovernorChange();
+
+      // Calling withdraw(proposalId=1, ...) even as governor/owner queues behind 24h timelock (no instant transfer)
       const balBefore = await mockUSDC.balanceOf(owner.address);
-      await treasury.setGovernor(owner.address);
-      await treasury["withdraw(uint256,address,uint256,string)"](1n, owner.address, amt, DELIVERABLE_CID);
-      expect((await mockUSDC.balanceOf(owner.address)) - balBefore).to.equal(amt);
+      await expect(
+        treasury["withdraw(uint256,address,uint256,string)"](1n, owner.address, amt, DELIVERABLE_CID)
+      ).to.emit(treasury, "WithdrawalQueued");
+      expect(await mockUSDC.balanceOf(owner.address)).to.equal(balBefore);
     });
 
-    it("F-23 & F-24 (Open): Crowdfund creator dust-approves milestones before backers fund, and surplus is locked", async function () {
+    it("5.1.1 / 5.2.3 / 5.2.5 / 5.2.7 / 5.2.8 (F-23/F-24): Crowdfund blocks creator contribution, caps goal, gates approvals, and refunds ties", async function () {
       const goal = 100n * 10n ** 6n;
       const SynArcCrowdfund = await ethers.getContractFactory("SynArcCrowdfund");
       const cf = await SynArcCrowdfund.deploy(
@@ -273,30 +326,41 @@ describe("SynArc Pre-Audit Security Verification (Regressions & Open PoCs)", fun
         "Campaign",
         "Desc",
         "Cat",
-        ["M1"],
-        [goal],
-        ["Deliverable"]
+        ["M1", "M2"],
+        [50n * 10n ** 6n, 50n * 10n ** 6n],
+        ["D1", "D2"]
       );
 
-      // Creator contributes 1 micro-USDC and immediately approves milestone 0
-      await mockUSDC.mint(owner.address, 1n);
-      await mockUSDC.approve(await cf.getAddress(), 1n);
-      await cf.contribute(1n);
-      await cf.approveMilestone(0);
+      // Creator & recipient cannot contribute
+      await mockUSDC.mint(owner.address, goal);
+      await mockUSDC.approve(await cf.getAddress(), goal);
+      await expect(cf.contribute(1n)).to.be.revertedWith("Creator or recipient cannot contribute");
 
-      // Backer funds the full goal (causing 1 micro-USDC surplus over goal)
-      await mockUSDC.mint(voter1.address, goal);
-      await mockUSDC.connect(voter1).approve(await cf.getAddress(), goal);
-      await cf.connect(voter1).contribute(goal);
+      // Backer1 funds 50 USDC; cannot approve milestone before goal is reached
+      await mockUSDC.mint(voter1.address, 50n * 10n ** 6n);
+      await mockUSDC.connect(voter1).approve(await cf.getAddress(), 50n * 10n ** 6n);
+      await cf.connect(voter1).contribute(50n * 10n ** 6n);
+      await expect(cf.connect(voter1).approveMilestone(0)).to.be.revertedWith("Goal not reached");
 
-      // Milestone already approved; creator/recipient withdraws goal immediately
-      await cf.withdrawMilestone(0);
-      expect(await mockUSDC.balanceOf(recipient.address)).to.equal(goal);
-      // 1 micro-USDC surplus remains locked with no refund/sweep path
-      expect(await mockUSDC.balanceOf(await cf.getAddress())).to.equal(1n);
+      // Over-goal contribution rejected
+      await mockUSDC.mint(attacker.address, 60n * 10n ** 6n);
+      await mockUSDC.connect(attacker).approve(await cf.getAddress(), 60n * 10n ** 6n);
+      await expect(cf.connect(attacker).contribute(60n * 10n ** 6n)).to.be.revertedWith("Contribution exceeds goal");
+
+      // Remaining 50 USDC reaches exact goal; 50/50 tie cannot approve milestone (>50% needed)
+      await cf.connect(attacker).contribute(50n * 10n ** 6n);
+      await cf.connect(voter1).approveMilestone(0);
+      expect((await cf.getMilestones())[0].approved).to.be.false;
+
+      // After deadline + 30d resolution window, unapproved milestone unlocks proportional refund
+      await ethers.provider.send("evm_increaseTime", [7 * 86400 + 30 * 86400 + 10]);
+      await ethers.provider.send("evm_mine", []);
+      const balBefore = await mockUSDC.balanceOf(voter1.address);
+      await cf.connect(voter1).claimUnapprovedMilestoneRefund(0);
+      expect((await mockUSDC.balanceOf(voter1.address)) - balBefore).to.equal(25n * 10n ** 6n);
     });
 
-    it("F-43 (Open, New): Releasing milestone 1 of a proposalId blocks milestone 2 of the same proposalId", async function () {
+    it("5.2.1 (F-43): Releasing milestone 1 does not block milestone 2 of the same proposalId", async function () {
       const mAmt = 20n * 10n ** 6n;
       await mockUSDC.mint(owner.address, 100n * 10n ** 6n);
       await mockUSDC.approve(await treasury.getAddress(), 100n * 10n ** 6n);
@@ -306,20 +370,18 @@ describe("SynArc Pre-Audit Security Verification (Regressions & Open PoCs)", fun
       await treasury.registerOrder(10n, 2n, recipient.address, mAmt, DOC_HASH, DELIVERABLE_CID);
 
       await treasury.releaseMilestone(10n, 1n, DOC_HASH, INVOICE_1, recipient.address, mAmt, 95);
-
-      // Milestone 2 has a different milestoneId & invoiceHash, yet fails as DuplicateRelease because proposalReleased[10] was set
-      await expect(
-        treasury.releaseMilestone(10n, 2n, DOC_HASH, INVOICE_2, recipient.address, mAmt, 95)
-      ).to.be.revertedWithCustomError(treasury, "DuplicateRelease");
+      await treasury.releaseMilestone(10n, 2n, DOC_HASH, INVOICE_2, recipient.address, mAmt, 95);
+      expect(await mockUSDC.balanceOf(recipient.address)).to.equal(mAmt * 2n);
     });
 
-    it("F-44 (Open, New): Unauthenticated caller can trigger releaseMilestone on Succeeded Governor proposal under cap", async function () {
-      const impact = 25n * 10n ** 6n; // <= 50 USDC threshold
+    it("5.1.3 & 5.2.6 (F-44): Unregistered proposal cannot release and arbitrary callers are blocked", async function () {
+      const impact = 25n * 10n ** 6n;
       await mockUSDC.mint(owner.address, impact);
       await mockUSDC.approve(await treasury.getAddress(), impact);
       await treasury.depositUSDC(impact);
 
-      await token.transfer(voter1.address, 1000n * 10n ** 18n);
+      await token.delegate(owner.address);
+      await token.transfer(voter1.address, 700_000n * 10n ** 18n);
       await token.connect(voter1).delegate(voter1.address);
       await ethers.provider.send("evm_mine", []);
 
@@ -327,19 +389,126 @@ describe("SynArc Pre-Audit Security Verification (Regressions & Open PoCs)", fun
         "Small Grant",
         "Desc",
         "Grant",
-        60,
+        3600,
         impact,
         recipient.address,
         DELIVERABLE_CID
       );
+      await ethers.provider.send("evm_increaseTime", [3601]);
+      for (let i = 0; i < 6; i++) await ethers.provider.send("evm_mine", []);
       await governor.connect(voter1).castVote(1n, 1);
-      await ethers.provider.send("evm_increaseTime", [130]);
+      await ethers.provider.send("evm_increaseTime", [3600 + 62]);
       await ethers.provider.send("evm_mine", []);
       expect(await governor.state(1n)).to.equal(4); // Succeeded
 
-      // Arbitrary caller (attacker) triggers releaseMilestone immediately with caller-supplied score 100, bypassing Governor.execute & 24h queue
-      await treasury.connect(attacker).releaseMilestone(1n, 0n, DOC_HASH, INVOICE_1, recipient.address, impact, 100);
-      expect(await mockUSDC.balanceOf(recipient.address)).to.equal(impact);
+      // No Governor fallback bypass
+      await expect(
+        treasury.connect(attacker).releaseMilestone(1n, 0n, DOC_HASH, INVOICE_1, recipient.address, impact, 100)
+      ).to.be.revertedWithCustomError(treasury, "OrderNotFound");
+
+      // Even if explicitly registered, arbitrary attacker cannot release under-cap order
+      await treasury.registerOrder(1n, 1n, recipient.address, impact, DOC_HASH, DELIVERABLE_CID);
+      await expect(
+        treasury.connect(attacker).releaseMilestone(1n, 1n, DOC_HASH, INVOICE_1, recipient.address, impact, 100)
+      ).to.be.revertedWithCustomError(treasury, "Unauthorized");
+    });
+
+    it("5.1.4: Per-order payee override on milestone 1 does not affect milestone 2", async function () {
+      const mAmt = 15n * 10n ** 6n;
+      await mockUSDC.mint(owner.address, 100n * 10n ** 6n);
+      await mockUSDC.approve(await treasury.getAddress(), 100n * 10n ** 6n);
+      await treasury.depositUSDC(100n * 10n ** 6n);
+
+      await treasury.registerOrder(77n, 1n, recipient.address, mAmt, DOC_HASH, DELIVERABLE_CID);
+      await treasury.registerOrder(77n, 2n, recipient.address, mAmt, DOC_HASH, DELIVERABLE_CID);
+
+      // Update payee strictly for milestone 1 to executor
+      await treasury.requestOrderPayeeChange(77n, 1n, executor.address);
+      await ethers.provider.send("evm_increaseTime", [2 * 86400 + 1]);
+      await ethers.provider.send("evm_mine", []);
+      await treasury.confirmOrderPayeeChange(77n, 1n);
+
+      // Milestone 1 goes to executor; Milestone 2 still goes to original recipient
+      await treasury.releaseMilestone(77n, 1n, DOC_HASH, INVOICE_1, executor.address, mAmt, 95);
+      await treasury.releaseMilestone(77n, 2n, DOC_HASH, INVOICE_2, recipient.address, mAmt, 95);
+      expect(await mockUSDC.balanceOf(executor.address)).to.equal(mAmt);
+      expect(await mockUSDC.balanceOf(recipient.address)).to.equal(mAmt);
+    });
+
+    it("5.2.4 & 5.2.11 & 5.2.12: proposeAction (EURC), rolling supermajority window, and epoch isolation", async function () {
+      const [, , , , , voter2] = await ethers.getSigners();
+      const amt = 30n * 10n ** 6n;
+      await mockEURC.mint(owner.address, amt);
+      await mockEURC.approve(await treasury.getAddress(), amt);
+      await treasury.depositEURC(amt);
+
+      await token.delegate(owner.address);
+      await token.transfer(voter1.address, 600_000n * 10n ** 18n);
+      await token.transfer(voter2.address, 400_000n * 10n ** 18n);
+      await token.connect(voter1).delegate(voter1.address);
+      await token.connect(voter2).delegate(voter2.address);
+      await ethers.provider.send("evm_mine", []);
+
+      // Proposal #1: 30 USDC impact (<= 50), 60% For passes
+      await governor["propose(string,string,string,uint256,uint256,address,string)"](
+        "Split 1", "Batch 1", "Funding", 3600, amt, recipient.address, DELIVERABLE_CID
+      );
+      await ethers.provider.send("evm_increaseTime", [3601]);
+      for (let i = 0; i < 6; i++) await ethers.provider.send("evm_mine", []);
+      await governor.connect(voter1).castVote(1n, 1);
+      await governor.connect(voter2).castVote(1n, 0);
+
+      // Proposal #2: another 30 USDC in rolling window -> cumulative 60 > 50 forces 66% supermajority
+      await governor["propose(string,string,string,uint256,uint256,address,string)"](
+        "Split 2", "Batch 2", "Funding", 3600, amt, recipient.address, DELIVERABLE_CID
+      );
+      await ethers.provider.send("evm_increaseTime", [3601]);
+      for (let i = 0; i < 6; i++) await ethers.provider.send("evm_mine", []);
+      await governor.connect(voter1).castVote(2n, 1);
+      await governor.connect(voter2).castVote(2n, 0);
+      await ethers.provider.send("evm_increaseTime", [3600 + 62]);
+      await ethers.provider.send("evm_mine", []);
+      expect(await governor.state(2n)).to.equal(3); // Defeated (60% < 66%)
+
+      // Proposal #3: typed proposeAction calling treasury.withdrawEURC (with 70% supermajority via owner vote)
+      const eurcData = treasury.interface.encodeFunctionData("withdrawEURC", [recipient.address, amt]);
+      await governor.proposeAction(
+        "EURC Grant",
+        "Withdraw EURC via typed action",
+        "Funding",
+        3600,
+        0,
+        await treasury.getAddress(),
+        eurcData,
+        DELIVERABLE_CID
+      );
+      await ethers.provider.send("evm_increaseTime", [3601]);
+      for (let i = 0; i < 6; i++) await ethers.provider.send("evm_mine", []);
+      await governor.connect(voter1).castVote(3n, 1);
+      await ethers.provider.send("evm_increaseTime", [3600 + 62]);
+      await ethers.provider.send("evm_mine", []);
+      await expect(governor.execute(3n)).to.emit(treasury, "WithdrawalQueued");
+
+      // 5.2.12: rotating governor bumps governorEpoch, preventing proposalId collision
+      const epochBefore = await treasury.governorEpoch();
+      await treasury.setGovernor(owner.address);
+      await ethers.provider.send("evm_increaseTime", [172801]);
+      await ethers.provider.send("evm_mine", []);
+      await treasury.confirmGovernorChange();
+      expect(await treasury.governorEpoch()).to.equal(epochBefore + 1n);
+    });
+
+    it("5.3.5 & 5.3.15: Configurable ERC8004 registry and Ownable2Step with disabled renounceOwnership", async function () {
+      await expect(agent.setERC8004Registry(await treasury.getAddress()))
+        .to.emit(agent, "RegistryUpdated");
+      expect(await agent.ERC8004_REGISTRY()).to.equal(await treasury.getAddress());
+
+      // renounceOwnership disabled; transferOwnership uses 2-step acceptance
+      await expect(treasury.renounceOwnership()).to.be.revertedWithCustomError(treasury, "Unauthorized");
+      await treasury.transferOwnership(voter1.address);
+      expect(await treasury.owner()).to.equal(owner.address);
+      await treasury.connect(voter1).acceptOwnership();
+      expect(await treasury.owner()).to.equal(voter1.address);
     });
   });
 });

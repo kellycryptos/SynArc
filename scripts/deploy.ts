@@ -39,11 +39,11 @@ async function main() {
   await tx.wait();
   console.log("Governor successfully set in Treasury!");
 
-  // 5. Transfer token ownership to governor (so governor can mint if needed)
-  console.log("Transferring token ownership to Governor...");
+  // 5. Initiate Ownable2Step token ownership transfer to governor (must be accepted via Governor.proposeAction calling token.acceptOwnership())
+  console.log("Initiating 2-step token ownership transfer to Governor...");
   const tokenTx = await token.transferOwnership(governorAddress);
   await tokenTx.wait();
-  console.log("Token ownership successfully transferred to Governor!");
+  console.log("Pending owner set to Governor. Submit/execute a Governor proposeAction(token.acceptOwnership()) proposal to finalize!");
 
   // 6. Save addresses to deployments/arcTestnet.json
   const deploymentsDir = path.join(__dirname, "../deployments");

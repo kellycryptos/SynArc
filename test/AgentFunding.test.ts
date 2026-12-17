@@ -60,9 +60,17 @@ describe("Agent Operating Treasury Funding and Rebalancing", function () {
     // 2. Set governor of treasuryAgent to agent contract address
     await treasuryAgent.setGovernor(await agent.getAddress());
 
-    // Distribute token shares for voting power
-    await token.transfer(voter1.address, 1000n * 10n ** 18n);
+    // Distribute token shares for voting power (>= 4% of 15M = 600,000 sARC quorum) and proposalThreshold
+    await token.transfer(voter1.address, 700_000n * 10n ** 18n);
     await token.connect(voter1).delegate(voter1.address);
+    await token.delegate(owner.address);
+
+    // Configure SynArcAgent allowlists & token caps
+    await agent.setAllowedToken(await mockUSDC.getAddress(), true, 100n * 10n ** 6n);
+    const withdrawSel = treasuryAgent.interface.getFunction("withdraw(address,uint256)")!.selector;
+    const depositSel = treasuryGovernance.interface.getFunction("depositUSDC(uint256)")!.selector;
+    await agent.setAllowedStrategy(await treasuryAgent.getAddress(), withdrawSel, true);
+    await agent.setAllowedStrategy(await treasuryGovernance.getAddress(), depositSel, true);
     await ethers.provider.send("evm_mine", []);
   });
 
@@ -78,19 +86,25 @@ describe("Agent Operating Treasury Funding and Rebalancing", function () {
     expect(await treasuryGovernance.usdcBalance()).to.equal(fundingAmount);
     expect(await treasuryAgent.usdcBalance()).to.equal(0n);
 
-    // 1. Submit proposal to fund the agent operating treasury
-    // propose(title, description, category, votingDuration, treasuryImpactValue, executionTarget)
-    const proposeTx = await governor.propose(
-      "Fund Agent Treasury - 100 USDC",
-      "Fund the agent operating treasury with 100 USDC",
+    // 1. Submit proposal to fund the agent operating treasury (7-arg propose with deliverableURI for funded proposals)
+    const proposeTx = await governor["propose(string,string,string,uint256,uint256,address,string)"](
+      "Fund Agent Treasury - 40 USDC",
+      "Fund the agent operating treasury with 40 USDC",
       "Treasury Allocation",
       86400, // 1 day voting duration
       fundingAmount,
-      await treasuryAgent.getAddress()
+      await treasuryAgent.getAddress(),
+      "ipfs://QmPgvwkpDNgHSTx3V7NrLwCrQbppN39Zpji6o3TwbtVuiU"
     );
     await proposeTx.wait();
 
     const proposalId = 1n;
+
+    // Advance past votingDelay (1h) + votingDelayBlocks (5 blocks)
+    await ethers.provider.send("evm_increaseTime", [3601]);
+    for (let i = 0; i < 6; i++) {
+      await ethers.provider.send("evm_mine", []);
+    }
 
     // 2. Vote FOR proposal
     await governor.connect(voter1).castVote(proposalId, 1); // 1 = For
@@ -157,15 +171,11 @@ describe("Agent Operating Treasury Funding and Rebalancing", function () {
     expect(await mockUSDC.balanceOf(await agent.getAddress())).to.equal(fundingAmount);
     expect(await treasuryAgent.usdcBalance()).to.equal(0n);
 
-    // Next, the agent executes the actual strategy (e.g., CCTP bridge or yield placement)
-    // We can simulate this by transferring funds to a target contract / EOA
-    const targetRecipient = owner.address;
-    const initialTargetBalance = await mockUSDC.balanceOf(targetRecipient);
+    // Next, raw ERC20 transfers via executeYieldStrategy are blocked by strategy hardening
     const bridgeCalldata = mockUSDC.interface.encodeFunctionData("transfer", [
-      targetRecipient,
+      owner.address,
       fundingAmount
     ]);
-
     await expect(
       agent.connect(executor).executeYieldStrategy(
         await mockUSDC.getAddress(),
@@ -173,11 +183,25 @@ describe("Agent Operating Treasury Funding and Rebalancing", function () {
         fundingAmount,
         bridgeCalldata
       )
+    ).to.be.revertedWith("Token contract cannot be strategy target");
+
+    // Instead, rebalance via allowlisted target contract (treasuryGovernance.depositUSDC)
+    const rebalanceCalldata = treasuryGovernance.interface.encodeFunctionData("depositUSDC", [
+      fundingAmount
+    ]);
+
+    await expect(
+      agent.connect(executor).executeYieldStrategy(
+        await treasuryGovernance.getAddress(),
+        await mockUSDC.getAddress(),
+        fundingAmount,
+        rebalanceCalldata
+      )
     )
       .to.emit(agent, "StrategyExecuted");
 
-    // Verify funds successfully reached the target
-    expect(await mockUSDC.balanceOf(targetRecipient)).to.equal(initialTargetBalance + fundingAmount);
+    // Verify funds successfully rebalanced back into treasuryGovernance
+    expect(await treasuryGovernance.usdcBalance()).to.equal(fundingAmount);
     expect(await mockUSDC.balanceOf(await agent.getAddress())).to.equal(0n);
   });
 });
