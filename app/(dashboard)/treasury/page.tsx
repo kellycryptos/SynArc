@@ -404,6 +404,12 @@ function TreasuryPageContent() {
   };
 
   const handleDepositSubmit = async () => {
+    if (isArcMainnet) {
+      setErrorMessage("Arc Mainnet treasury deposits are paused during a contract upgrade.");
+      setTxStep("error");
+      return;
+    }
+
     const amount = parseFloat(depositAmount);
     const token = selectedToken;
     
@@ -739,7 +745,7 @@ function TreasuryPageContent() {
                 className="px-4 py-2 sm:px-5 sm:py-2.5 rounded-xl bg-gradient-to-r from-[#2F6FFF] to-[#4F8BFF] text-white font-space font-semibold text-xs tracking-wide shadow-md shadow-[#2F6FFF]/20 hover:opacity-95 active:scale-[0.98] transition-all flex items-center justify-center gap-2 cursor-pointer"
               >
                 <Wallet className="w-4 h-4" />
-                Connect Wallet to Deposit
+                {isArcMainnet ? "Connect Wallet" : "Connect Wallet to Deposit"}
               </button>
             ) : (
               <>
@@ -759,11 +765,17 @@ function TreasuryPageContent() {
                 </Link>
 
                 <button 
-                  onClick={() => setModalOpen(true)}
-                  className="px-3.5 py-2 sm:px-4 sm:py-2.5 rounded-xl bg-gradient-to-r from-[#2F6FFF] to-[#4F8BFF] text-white font-space font-semibold text-xs tracking-wide shadow-md shadow-[#2F6FFF]/20 hover:opacity-95 active:scale-[0.98] transition-all flex items-center justify-center gap-2 cursor-pointer"
+                  onClick={() => {
+                    if (!isArcMainnet) setModalOpen(true);
+                  }}
+                  disabled={isArcMainnet}
+                  className={isArcMainnet
+                    ? "px-3.5 py-2 sm:px-4 sm:py-2.5 rounded-xl bg-surface border border-amber-500/30 text-amber-400 font-space font-semibold text-xs tracking-wide flex items-center justify-center gap-2 cursor-not-allowed opacity-80"
+                    : "px-3.5 py-2 sm:px-4 sm:py-2.5 rounded-xl bg-gradient-to-r from-[#2F6FFF] to-[#4F8BFF] text-white font-space font-semibold text-xs tracking-wide shadow-md shadow-[#2F6FFF]/20 hover:opacity-95 active:scale-[0.98] transition-all flex items-center justify-center gap-2 cursor-pointer"
+                  }
                 >
                   <PlusCircle className="w-3.5 h-3.5" />
-                  Deposit Assets
+                  {isArcMainnet ? "Deposits Paused" : "Deposit Assets"}
                 </button>
               </>
             )}

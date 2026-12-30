@@ -20,7 +20,7 @@ export function DashboardLayout({ children }: { children: React.ReactNode }) {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const pathname = usePathname();
   const { isAuthenticated, isCircle } = useAuth();
-  const { isUnsupported: wagmiUnsupported } = useArcNetwork();
+  const { isUnsupported: wagmiUnsupported, isArcMainnet } = useArcNetwork();
   const { switchToArc, isSwitching } = useSwitchArcNetwork();
 
   // Close sidebar drawer on route changes
@@ -93,6 +93,14 @@ export function DashboardLayout({ children }: { children: React.ReactNode }) {
             </motion.div>
           )}
         </AnimatePresence>
+
+        {/* Mainnet Deposit Suspension Banner */}
+        {isArcMainnet && (
+          <div className="bg-amber-500/10 border-b border-amber-500/20 px-4 py-2.5 flex items-center gap-2.5 text-xs sm:text-sm text-amber-400 z-20 shrink-0">
+            <AlertTriangle className="w-4 h-4 shrink-0 text-amber-400" />
+            <span>Arc Mainnet treasury deposits are paused during a contract upgrade.</span>
+          </div>
+        )}
 
         <main className="flex-1 overflow-x-hidden p-4 sm:p-6 lg:p-8 pb-12">
           <WalletGuard>
